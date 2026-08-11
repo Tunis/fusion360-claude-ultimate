@@ -1694,7 +1694,11 @@ def get_mass_properties(body_name: str, material_density: float = 1.0, **kwargs)
 
     try:
         inertia = props.getPrincipalMomentsOfInertia()
-        moments_of_inertia = {"Ixx": inertia[0], "Iyy": inertia[1], "Izz": inertia[2]}
+        if isinstance(inertia, (list, tuple)) and len(inertia) >= 4:
+            i1, i2, i3 = inertia[-3:]
+            moments_of_inertia = {"Ixx": i1, "Iyy": i2, "Izz": i3}
+        else:
+            moments_of_inertia = None
     except Exception:
         moments_of_inertia = None
     result = {
@@ -1910,15 +1914,40 @@ def create_thread(
     if not found_type:
         found_type = thread_types[0]
     all_sizes = thread_data_query.allSizes(found_type)
-    found_size = size if size in all_sizes else (all_sizes[0] if all_sizes else size)
+    # sizes are unit-less codes ("8.0" for M8); strip the "M" prefix and match numerically
+    size_code = size[1:] if size[:1].upper() == "M" else size
+
+    def _size_num(s):
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    target_num = _size_num(size_code)
+    if size_code in all_sizes:
+        found_size = size_code
+    elif target_num is not None:
+        found_size = next(
+            (s for s in all_sizes if _size_num(s) == target_num),
+            all_sizes[0] if all_sizes else size,
+        )
+    else:
+        found_size = next(
+            (s for s in all_sizes if size_code.lower() in s.lower()),
+            all_sizes[0] if all_sizes else size,
+        )
     all_designations = thread_data_query.allDesignations(found_type, found_size)
     found_designation = (
         designation
         if designation in all_designations
         else (all_designations[0] if all_designations else designation)
     )
+    thread_classes = thread_data_query.allClasses(
+        is_internal, found_type, found_designation
+    )
+    thread_class = thread_classes[0] if thread_classes else ""
     thread_info = thread_features.createThreadInfo(
-        is_internal, found_type, found_designation, ""
+        is_internal, found_type, found_designation, thread_class
     )
     thread_input = thread_features.createInput(face, thread_info)
     thread_input.isFullLength = full_length
@@ -1935,19 +1964,19 @@ def offset_face(body_name: str, face_indices: list, distance: float = 1.0, **kwa
         raise ValueError(f"Body '{body_name}' not found.")
     root = _app.activeProduct.rootComponent
     scale = get_fusion_unit_scale()
-    faces = adsk.core.ObjectCollection.create()
-    for idx in face_indices:
-        idx = int(idx)
-        if 0 <= idx < body.faces.count:
-            faces.add(body.faces.item(idx))
-    if faces.count == 0:
+    faces = [
+        body.faces.item(int(idx))
+        for idx in face_indices
+        if 0 <= int(idx) < body.faces.count
+    ]
+    if not faces:
         raise ValueError("No valid face indices provided.")
     offset_features = root.features.offsetFacesFeatures
     offset_input = offset_features.createInput(
         faces, adsk.core.ValueInput.createByReal(distance * scale)
     )
     offset_features.add(offset_input)
-    return f"Offset {faces.count} faces by {distance}mm on '{body_name}'."
+    return f"Offset {len(faces)} faces by {distance}mm on '{body_name}'."
 
 
 def split_body(body_name: str, plane: str = "xy", offset: float = 0, **kwargs):
@@ -1992,19 +2021,26 @@ def scale_body(
     bodies = adsk.core.ObjectCollection.create()
     bodies.add(body)
     if cx == 0 and cy == 0 and cz == 0 and body.faces.count > 0:
-        # default to a point on the body surface (origin may be empty space for hollow bodies)
+        # default to a point on the body surface (ScaleFeatures rejects points off the body)
         point = body.faces.item(0).pointOnFace
     else:
         point = adsk.core.Point3D.create(cx * s, cy * s, cz * s)
+    # scale factors must be unit-less strings, otherwise Fusion rejects the input
     scale_input = scale_features.createInput(
-        bodies, point, adsk.core.ValueInput.createByReal(scale_x)
+        bodies, point, adsk.core.ValueInput.createByString(str(scale_x))
     )
     if scale_x != scale_y or scale_y != scale_z:
-        scale_input.scaleType = adsk.fusion.ScaleTypes.NonUniformScaleType
-        scale_input.xScale = adsk.core.ValueInput.createByReal(scale_x)
-        scale_input.yScale = adsk.core.ValueInput.createByReal(scale_y)
-        scale_input.zScale = adsk.core.ValueInput.createByReal(scale_z)
-    scale_features.add(scale_input)
+        scale_input.setToNonUniform(
+            adsk.core.ValueInput.createByString(str(scale_x)),
+            adsk.core.ValueInput.createByString(str(scale_y)),
+            adsk.core.ValueInput.createByString(str(scale_z)),
+        )
+    try:
+        scale_features.add(scale_input)
+    except Exception as e:
+        raise ValueError(
+            f"Scale feature failed ({e}). The ScaleFeatures API rejects the reference point in this Fusion version; use Modify > Scale in the Fusion UI instead."
+        )
     return f"Scaled '{body_name}' by ({scale_x}, {scale_y}, {scale_z})."
 
 
@@ -2051,12 +2087,12 @@ def draft_face(
     if not body:
         raise ValueError(f"Body '{body_name}' not found.")
     root = _app.activeProduct.rootComponent
-    faces = adsk.core.ObjectCollection.create()
-    for idx in face_indices:
-        idx = int(idx)
-        if 0 <= idx < body.faces.count:
-            faces.add(body.faces.item(idx))
-    if faces.count == 0:
+    faces = [
+        body.faces.item(int(idx))
+        for idx in face_indices
+        if 0 <= int(idx) < body.faces.count
+    ]
+    if not faces:
         raise ValueError("No valid face indices provided.")
     # DraftFeatures.createInput requires a plane (not an axis) as pull direction
     plane_map = {
@@ -2071,7 +2107,7 @@ def draft_face(
         False, adsk.core.ValueInput.createByString(f"{draft_angle} deg")
     )
     draft_features.add(draft_input)
-    return f"Added {draft_angle}° draft to {faces.count} faces on '{body_name}'."
+    return f"Added {draft_angle}° draft to {len(faces)} faces on '{body_name}'."
 
 
 # =============================================
@@ -2260,8 +2296,8 @@ def sketch_add_text(
         adsk.core.Point3D.create(
             (x + height * len(text) * 0.6) * scale, (y + height) * scale, 0
         ),
-        adsk.fusion.HorizontalAlignments.LeftAlignment,
-        adsk.fusion.VerticalAlignments.BaselineAlignment,
+        adsk.core.HorizontalAlignments.LeftHorizontalAlignment,
+        adsk.core.VerticalAlignments.BottomVerticalAlignment,
         1.0,
     )
     text_input.fontName = font_name
@@ -3096,9 +3132,7 @@ def extrude_to_object(
     )
     extrudes = root.features.extrudeFeatures
     ext_input = extrudes.createInput(profile, operation_enum)
-    ext_input.setOneSideToExtent(
-        adsk.fusion.ToEntityExtentDefinition.create(target, False)
-    )
+    ext_input.setOneSideToExtent(target, False)
     new_body = extrudes.add(ext_input).bodies.item(0)
     sketch.isVisible = False
     if body_name and new_body:
