@@ -6,3 +6,5 @@ fusion_response.txt
 .DS_Store
 Thumbs.db
 .claude/
+
+__pycache__/
