@@ -1862,25 +1862,36 @@ def create_hole(
     root = _app.activeProduct.rootComponent
     scale = get_fusion_unit_scale()
     face = body.faces.item(face_index)
-    # Create a sketch on the target face and draw a circle for the hole
-    sketch = root.sketches.add(face)
+    # Sketch on a plane slightly offset from the face: extruding from the face
+    # itself makes the boolean cut return an intersection in recent Fusion versions.
+    planes = root.constructionPlanes
+    plane_input = planes.createInput()
+    plane_input.setByOffset(face, adsk.core.ValueInput.createByReal(0.05 * scale))
+    offset_plane = planes.add(plane_input)
+    sketch = root.sketches.add(offset_plane)
     sketch.sketchCurves.sketchCircles.addByCenterRadius(
         adsk.core.Point3D.create(x * scale, y * scale, 0), (diameter / 2) * scale
     )
     prof = sketch.profiles.item(0)
     extrudes = root.features.extrudeFeatures
+    # Extrude the hole cylinder as a separate body (negative distance = into the body)
     ext_input = extrudes.createInput(
-        prof, adsk.fusion.FeatureOperations.CutFeatureOperation
+        prof, adsk.fusion.FeatureOperations.NewBodyFeatureOperation
     )
     if hole_type == "through_all" or depth == 0:
-        ext_input.setAllExtent(adsk.fusion.ExtentDirections.NegativeExtentDirection)
+        bb = body.boundingBox
+        dist = bb.maxPoint.distanceTo(bb.minPoint) + 10 * scale
     else:
-        distance = adsk.core.ValueInput.createByReal(depth * scale)
-        extent_def = adsk.fusion.DistanceExtentDefinition.create(distance)
-        ext_input.setOneSideExtent(
-            extent_def, adsk.fusion.ExtentDirections.NegativeExtentDirection
-        )
-    extrudes.add(ext_input)
+        dist = depth * scale + 10 * scale
+    ext_input.setDistanceExtent(False, adsk.core.ValueInput.createByReal(-dist))
+    tool_body = extrudes.add(ext_input).bodies.item(0)
+    # Boolean cut of the cylinder out of the body
+    combine_features = root.features.combineFeatures
+    combine_input = combine_features.createInput(
+        body, adsk.core.ObjectCollection.createWithArray([tool_body])
+    )
+    combine_input.operation = adsk.fusion.FeatureOperations.CutFeatureOperation
+    combine_features.add(combine_input)
     sketch.isVisible = False
     return f"Created {hole_type} hole (d={diameter}mm) on '{body_name}'."
 
@@ -1942,18 +1953,27 @@ def create_thread(
         if designation in all_designations
         else (all_designations[0] if all_designations else designation)
     )
-    thread_classes = thread_data_query.allClasses(
-        is_internal, found_type, found_designation
-    )
-    thread_class = thread_classes[0] if thread_classes else ""
-    thread_info = thread_features.createThreadInfo(
-        is_internal, found_type, found_designation, thread_class
-    )
-    thread_input = thread_features.createInput(face, thread_info)
-    thread_input.isFullLength = full_length
-    if not full_length and length > 0:
-        thread_input.threadLength = adsk.core.ValueInput.createByReal(length * scale)
-    thread_features.add(thread_input)
+
+    def _build_thread_input(internal):
+        thread_classes = thread_data_query.allClasses(
+            internal, found_type, found_designation
+        )
+        thread_class = thread_classes[0] if thread_classes else ""
+        info = thread_features.createThreadInfo(
+            internal, found_type, found_designation, thread_class
+        )
+        inp = thread_features.createInput(face, info)
+        inp.isFullLength = full_length
+        if not full_length and length > 0:
+            inp.threadLength = adsk.core.ValueInput.createByReal(length * scale)
+        return inp
+
+    try:
+        thread_features.add(_build_thread_input(is_internal))
+    except Exception:
+        # Face externality may not match the requested flag (hole faces report as
+        # external in recent Fusion versions) - retry with the opposite flag.
+        thread_features.add(_build_thread_input(not is_internal))
     return f"Added {found_designation} thread to '{body_name}' face {face_index}."
 
 
