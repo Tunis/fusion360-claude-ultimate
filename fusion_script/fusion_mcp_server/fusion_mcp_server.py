@@ -1568,9 +1568,9 @@ def get_faces_info(body_name: str, **kwargs):
                     "z": geom.normal.z,
                 }
                 face_data["center"] = {
-                    "x": geom.origin.x / scale,
-                    "y": geom.origin.y / scale,
-                    "z": geom.origin.z / scale,
+                    "x": face.centroid.x / scale,
+                    "y": face.centroid.y / scale,
+                    "z": face.centroid.z / scale,
                 }
             elif geom.objectType == adsk.core.Cylinder.classType():
                 face_data["type"] = "cylindrical"
@@ -2354,16 +2354,47 @@ def sketch_extrude(
         operation.lower(), adsk.fusion.FeatureOperations.NewBodyFeatureOperation
     )
     extrudes = root.features.extrudeFeatures
-    ext_input = extrudes.createInput(profile, operation_enum)
     distance = adsk.core.ValueInput.createByReal(height * scale)
+
+    if operation.lower() == "cut":
+        # Direct cut extrudes are unreliable in recent Fusion versions (they can
+        # remove the wrong volume). Use a separate tool body + boolean cut instead.
+        ext_input = extrudes.createInput(
+            profile, adsk.fusion.FeatureOperations.NewBodyFeatureOperation
+        )
+        if symmetric:
+            ext_input.setSymmetricExtent(distance, True)
+        elif direction.lower() == "positive":
+            ext_input.setDistanceExtent(False, distance)
+        else:
+            ext_input.setDistanceExtent(
+                False, adsk.core.ValueInput.createByReal(-height * scale)
+            )
+        tool = extrudes.add(ext_input).bodies.item(0)
+        target = None
+        for b in root.bRepBodies:
+            if b != tool:
+                target = b
+                break
+        if not target:
+            raise ValueError("No body found to cut.")
+        combine_features = root.features.combineFeatures
+        combine_input = combine_features.createInput(
+            target, adsk.core.ObjectCollection.createWithArray([tool])
+        )
+        combine_input.operation = adsk.fusion.FeatureOperations.CutFeatureOperation
+        combine_features.add(combine_input)
+        sketch.isVisible = False
+        return target.name
+
+    ext_input = extrudes.createInput(profile, operation_enum)
     if symmetric:
         ext_input.setSymmetricExtent(distance, True)
     elif direction.lower() == "positive":
         ext_input.setDistanceExtent(False, distance)
     else:
-        extent_def = adsk.fusion.DistanceExtentDefinition.create(distance)
-        ext_input.setOneSideExtent(
-            extent_def, adsk.fusion.ExtentDirections.NegativeExtentDirection
+        ext_input.setDistanceExtent(
+            False, adsk.core.ValueInput.createByReal(-height * scale)
         )
     new_body = extrudes.add(ext_input).bodies.item(0)
     sketch.isVisible = False
@@ -2929,39 +2960,43 @@ def create_counterbore_hole(
     root = _app.activeProduct.rootComponent
     scale = get_fusion_unit_scale()
     face = body.faces.item(face_index)
-    # Step 1: Counterbore (large, shallow)
-    sketch1 = root.sketches.add(face)
-    sketch1.sketchCurves.sketchCircles.addByCenterRadius(
-        adsk.core.Point3D.create(x * scale, y * scale, 0),
-        (counterbore_diameter / 2) * scale,
-    )
-    prof1 = sketch1.profiles.item(0)
+    # Offset plane: extruding from the face itself breaks boolean cuts in recent Fusion versions
+    planes = root.constructionPlanes
+    plane_input = planes.createInput()
+    plane_input.setByOffset(face, adsk.core.ValueInput.createByReal(0.05 * scale))
+    offset_plane = planes.add(plane_input)
     extrudes = root.features.extrudeFeatures
-    ext1 = extrudes.createInput(
-        prof1, adsk.fusion.FeatureOperations.CutFeatureOperation
-    )
-    ext1.setDistanceExtent(
-        False, adsk.core.ValueInput.createByReal(counterbore_depth * scale)
-    )
-    extrudes.add(ext1)
-    sketch1.isVisible = False
-    # Step 2: Through hole (narrow, deep)
-    sketch2 = root.sketches.add(face)
-    sketch2.sketchCurves.sketchCircles.addByCenterRadius(
-        adsk.core.Point3D.create(x * scale, y * scale, 0), (hole_diameter / 2) * scale
-    )
-    prof2 = sketch2.profiles.item(0)
-    ext2 = extrudes.createInput(
-        prof2, adsk.fusion.FeatureOperations.CutFeatureOperation
-    )
-    if hole_depth == 0:
-        ext2.setAllExtent(adsk.fusion.ExtentDirections.NegativeExtentDirection)
-    else:
-        ext2.setDistanceExtent(
-            False, adsk.core.ValueInput.createByReal(hole_depth * scale)
+    combine_features = root.features.combineFeatures
+
+    def _cut_cylinder(radius, dist):
+        sk = root.sketches.add(offset_plane)
+        sk.sketchCurves.sketchCircles.addByCenterRadius(
+            adsk.core.Point3D.create(x * scale, y * scale, 0), radius
         )
-    extrudes.add(ext2)
-    sketch2.isVisible = False
+        prof = sk.profiles.item(0)
+        ei = extrudes.createInput(
+            prof, adsk.fusion.FeatureOperations.NewBodyFeatureOperation
+        )
+        ei.setDistanceExtent(False, adsk.core.ValueInput.createByReal(-dist))
+        tool = extrudes.add(ei).bodies.item(0)
+        ci = combine_features.createInput(
+            body, adsk.core.ObjectCollection.createWithArray([tool])
+        )
+        ci.operation = adsk.fusion.FeatureOperations.CutFeatureOperation
+        combine_features.add(ci)
+        sk.isVisible = False
+
+    # Step 1: Counterbore (large, shallow)
+    _cut_cylinder(
+        (counterbore_diameter / 2) * scale, counterbore_depth * scale + 1 * scale
+    )
+    # Step 2: Through hole (narrow, deep)
+    if hole_depth == 0:
+        bb = body.boundingBox
+        dist = bb.maxPoint.distanceTo(bb.minPoint) + 10 * scale
+    else:
+        dist = hole_depth * scale + 10 * scale
+    _cut_cylinder((hole_diameter / 2) * scale, dist)
     return f"Created counterbore hole (bore d={counterbore_diameter}mm, hole d={hole_diameter}mm) on '{body_name}'."
 
 
@@ -2985,42 +3020,49 @@ def create_countersink_hole(
     root = _app.activeProduct.rootComponent
     scale = get_fusion_unit_scale()
     face = body.faces.item(face_index)
-    # Step 1: Countersink cone
+    # Offset plane: extruding from the face itself breaks boolean cuts in recent Fusion versions
+    planes = root.constructionPlanes
+    plane_input = planes.createInput()
+    plane_input.setByOffset(face, adsk.core.ValueInput.createByReal(0.05 * scale))
+    offset_plane = planes.add(plane_input)
+    extrudes = root.features.extrudeFeatures
+    combine_features = root.features.combineFeatures
+
+    def _cut_body(radius, dist, taper_deg=None):
+        sk = root.sketches.add(offset_plane)
+        sk.sketchCurves.sketchCircles.addByCenterRadius(
+            adsk.core.Point3D.create(x * scale, y * scale, 0), radius
+        )
+        prof = sk.profiles.item(0)
+        ei = extrudes.createInput(
+            prof, adsk.fusion.FeatureOperations.NewBodyFeatureOperation
+        )
+        ei.setDistanceExtent(False, adsk.core.ValueInput.createByReal(-dist))
+        if taper_deg is not None:
+            ei.taperAngle = adsk.core.ValueInput.createByString(f"{taper_deg} deg")
+        tool = extrudes.add(ei).bodies.item(0)
+        ci = combine_features.createInput(
+            body, adsk.core.ObjectCollection.createWithArray([tool])
+        )
+        ci.operation = adsk.fusion.FeatureOperations.CutFeatureOperation
+        combine_features.add(ci)
+        sk.isVisible = False
+
+    # Step 1: Countersink cone (tapered)
     half_angle_rad = math.radians(countersink_angle / 2)
     cone_depth = ((countersink_diameter - hole_diameter) / 2) / math.tan(half_angle_rad)
-    sketch1 = root.sketches.add(face)
-    sketch1.sketchCurves.sketchCircles.addByCenterRadius(
-        adsk.core.Point3D.create(x * scale, y * scale, 0),
+    _cut_body(
         (countersink_diameter / 2) * scale,
+        cone_depth * scale + 1 * scale,
+        taper_deg=90 - countersink_angle / 2,
     )
-    prof1 = sketch1.profiles.item(0)
-    extrudes = root.features.extrudeFeatures
-    ext1 = extrudes.createInput(
-        prof1, adsk.fusion.FeatureOperations.CutFeatureOperation
-    )
-    dist1 = adsk.core.ValueInput.createByReal(cone_depth * scale)
-    ext1.setDistanceExtent(False, dist1)
-    taper_val = adsk.core.ValueInput.createByString(f"{90 - countersink_angle / 2} deg")
-    ext1.taperAngle = taper_val
-    extrudes.add(ext1)
-    sketch1.isVisible = False
     # Step 2: Through hole
-    sketch2 = root.sketches.add(face)
-    sketch2.sketchCurves.sketchCircles.addByCenterRadius(
-        adsk.core.Point3D.create(x * scale, y * scale, 0), (hole_diameter / 2) * scale
-    )
-    prof2 = sketch2.profiles.item(0)
-    ext2 = extrudes.createInput(
-        prof2, adsk.fusion.FeatureOperations.CutFeatureOperation
-    )
     if hole_depth == 0:
-        ext2.setAllExtent(adsk.fusion.ExtentDirections.NegativeExtentDirection)
+        bb = body.boundingBox
+        dist = bb.maxPoint.distanceTo(bb.minPoint) + 10 * scale
     else:
-        ext2.setDistanceExtent(
-            False, adsk.core.ValueInput.createByReal(hole_depth * scale)
-        )
-    extrudes.add(ext2)
-    sketch2.isVisible = False
+        dist = hole_depth * scale + 10 * scale
+    _cut_body((hole_diameter / 2) * scale, dist)
     return f"Created countersink hole (sink d={countersink_diameter}mm at {countersink_angle}°, hole d={hole_diameter}mm) on '{body_name}'."
 
 
